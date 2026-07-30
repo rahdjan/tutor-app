@@ -5,6 +5,7 @@ import { requireTutor } from "@/lib/access";
 import { prisma } from "@/lib/prisma";
 import { DashboardHeader } from "@/components/dashboard-header";
 import { formatTopicLabel } from "@/lib/curriculum-topics";
+import { topicCode } from "@/lib/task-codes";
 import { visibleTopicsWhere } from "@/lib/topic-visibility";
 import {
   AddBankForm,
@@ -14,6 +15,7 @@ import {
   MetaForm,
   SheetTaskRow,
 } from "./controls";
+import { AiSheetPanel } from "./ai-panel";
 
 export const metadata: Metadata = { title: "Рабочий лист" };
 
@@ -71,12 +73,27 @@ export default async function WorksheetPage({
   const topics = await prisma.topic.findMany({
     where: visibleTopicsWhere(session.user),
     orderBy: [{ exam: "asc" }, { grade: "asc" }, { order: "asc" }],
-    select: { id: true, title: true, exam: true, kimNumber: true, grade: true, section: true },
+    select: { id: true, title: true, exam: true, kimNumber: true, grade: true, section: true, tutorId: true },
   });
   const topicOptions = topics.map((t) => ({
     id: t.id,
     label: formatTopicLabel(t),
   }));
+
+  // Те же темы, но «в кодах» — формат topic_code для ИИ-импорта в лист
+  // (см. app/tutor/tasks/ai-import/page.tsx). curriculumTopicOptions — только
+  // общая программа предмета: по этому списку модель классифицирует задачи.
+  const topicCodeOptions = topics.map((t) => ({
+    code: topicCode(t),
+    label: formatTopicLabel(t),
+  }));
+  const curriculumTopicOptions = topics
+    .filter((t) => t.exam === null && t.tutorId === null)
+    .map((t) => ({
+      code: topicCode(t),
+      title: t.title,
+      label: formatTopicLabel(t),
+    }));
 
   const students = await prisma.student.findMany({
     where: { tutorId },
@@ -108,6 +125,15 @@ export default async function WorksheetPage({
         <MetaForm sheet={sheet} />
       </section>
 
+      {/* Полная ширина: черновику из десятка задач нужно место */}
+      <section className="window-card mb-6 p-5">
+        <AiSheetPanel
+          worksheetId={sheet.id}
+          topicOptions={topicCodeOptions}
+          curriculumTopicOptions={curriculumTopicOptions}
+        />
+      </section>
+
       <div className="grid items-start gap-6 lg:grid-cols-2">
         {/* Задачи листа */}
         <section className="window-card p-6">
@@ -116,8 +142,8 @@ export default async function WorksheetPage({
           </p>
           {sheet.tasks.length === 0 ? (
             <p className="text-sm text-muted">
-              Пока пусто. Добавьте задачи из банка справа — вручную галочками или
-              автоподбором.
+              Пока пусто. Сфотографируйте страницу учебника наверху, добавьте
+              задачи из банка справа или подберите автоподбором.
             </p>
           ) : (
             <ul className="space-y-3">

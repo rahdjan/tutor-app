@@ -6,6 +6,9 @@ import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma";
 import { requireTutor } from "@/lib/access";
+import { consumeRateLimit, retryHint } from "@/lib/rate-limit";
+import { createTasksFromRaw, type RawTask } from "@/lib/task-import";
+import { resolveSubject } from "@/lib/topic-visibility";
 import type { FormState } from "@/app/actions/auth";
 
 /** Лист текущего репетитора или null. */
@@ -160,6 +163,83 @@ export async function autoPickTasks(
 
   revalidatePath(sheetPath(worksheetId));
   return { ok: true };
+}
+
+export type SheetImportState = {
+  error?: string;
+  ok?: boolean;
+  /** Создано задач в банке */
+  created?: number;
+  /** Из них реально добавлено в лист */
+  added?: number;
+  problems?: string[];
+};
+
+/**
+ * Сохранить проверенный ИИ-черновик: создать задачи в банке и сразу дописать
+ * их в конец листа. Черновик приходит в поле `json` в том же формате, что у
+ * импорта JSON (см. lib/task-import.ts).
+ */
+export async function importTasksToWorksheet(
+  _prev: SheetImportState,
+  formData: FormData,
+): Promise<SheetImportState> {
+  const session = await requireTutor();
+  const tutorId = session.user.id;
+  const worksheetId = String(formData.get("worksheetId") ?? "");
+
+  // Владение проверяем до лимита: сжечь часовую квоту репетитора на чужом или
+  // устаревшем id хуже, чем ничтожная поверхность для перебора.
+  const sheet = await ownWorksheet(worksheetId, tutorId);
+  if (!sheet) return { error: "Лист не найден." };
+
+  // Тот же ключ, что у импорта JSON: ограничивается одно и то же — массовое
+  // создание задач. Отдельный ключ просто удвоил бы лимит.
+  const limit = await consumeRateLimit(`import:${tutorId}`, { windowSec: 3600, max: 10 });
+  if (!limit.allowed) {
+    return { error: `Слишком много сохранений задач за час. ${retryHint(limit.retryAfterSec)}` };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(String(formData.get("json") ?? ""));
+  } catch {
+    return { error: "Не получилось разобрать черновик — обновите страницу и попробуйте снова." };
+  }
+  const list = Array.isArray(parsed) ? (parsed as RawTask[]) : null;
+  if (!list || list.length === 0) return { error: "Отметьте хотя бы одну задачу." };
+  if (list.length > 100) {
+    return { error: "За один раз в лист можно добавить до 100 задач." };
+  }
+
+  const { createdIds, problems } = await createTasksFromRaw(
+    list,
+    tutorId,
+    resolveSubject(session.user),
+  );
+
+  const last = await prisma.worksheetTask.findFirst({
+    where: { worksheetId },
+    orderBy: { order: "desc" },
+    select: { order: true },
+  });
+  let order = (last?.order ?? 0) + 1;
+  let added = 0;
+  try {
+    for (const taskId of createdIds) {
+      // Без .catch, в отличие от addWorksheetTasks: id только что созданы в
+      // этом же запросе, поэтому @@unique([worksheetId, taskId]) сработать не
+      // может — исключение здесь означает реальную ошибку, глушить нельзя.
+      await prisma.worksheetTask.create({ data: { worksheetId, taskId, order: order++ } });
+      added++;
+    }
+  } catch {
+    problems.push("Часть задач сохранена в банк, но не попала в лист — добавьте их вручную.");
+  }
+
+  revalidatePath(sheetPath(worksheetId));
+  revalidatePath("/tutor/tasks"); // задачи заодно появились в банке
+  return { ok: true, created: createdIds.length, added, problems };
 }
 
 export async function removeWorksheetTask(

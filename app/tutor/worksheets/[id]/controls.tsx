@@ -14,7 +14,7 @@ import {
 } from "@/app/actions/worksheets";
 import { renderMathHtml } from "@/lib/latex";
 
-function ErrorNote({ text }: { text?: string }) {
+export function ErrorNote({ text }: { text?: string }) {
   if (!text) return null;
   return (
     <p className="rounded-lg border-[1.5px] border-[#b3492f] bg-[#fbeae5] px-3 py-2 text-sm text-[#8f3a25]">

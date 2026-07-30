@@ -1,4 +1,4 @@
-// ИИ-извлечение задач из PDF, изображения или текста.
+// ИИ-извлечение задач из PDF, изображений или текста.
 // Работает через OpenAI-совместимый API (у нас — агрегатор AITunnel,
 // модель Gemini 2.5 Flash). Всё настраивается переменными окружения:
 //   AI_API_KEY  — ключ (обязателен)
@@ -11,7 +11,11 @@
 import { OTHER_TOPIC_TITLE } from "@/lib/curriculum-topics";
 import type { Subject } from "@/app/generated/prisma/enums";
 
-function buildPrompt(topics: string[], subject: Subject): string {
+function buildPrompt(
+  topics: string[],
+  subject: Subject,
+  multiPage = false,
+): string {
   const topicList = topics.map((t) => `- ${t}`).join("\n");
 
   const intro =
@@ -33,6 +37,16 @@ function buildPrompt(topics: string[], subject: Subject): string {
 `
       : "";
 
+  // Только когда картинок правда несколько: с одной страницей это правило
+  // подталкивает модель «додумать» продолжение, которого нет.
+  const multiPageRule = multiPage
+    ? `- Изображений несколько — это страницы одного материала, идущие по порядку.
+  Разбирай их как один материал: задачу, начатую на одной странице и
+  продолженную на следующей, собери в один элемент; одну и ту же задачу
+  с разных страниц не дублируй.
+`
+    : "";
+
   return `${intro}
 
 Верни СТРОГО JSON-объект вида {"tasks": [...]} без каких-либо пояснений и без markdown-ограждений. Формат каждой задачи в массиве tasks:
@@ -48,7 +62,7 @@ function buildPrompt(topics: string[], subject: Subject): string {
 
 Правила:
 - Каждая задача материала — отдельный элемент массива. Номера заданий в текст не включай.
-- Ничего не выдумывай: если ответа/решения нет — null.
+${multiPageRule}- Ничего не выдумывай: если ответа/решения нет — null.
 ${formulaRules}- Классификация: поле "topic" заполняй СТРОГО одним из заголовков списка ниже
   (скопируй точный текст, ничего от себя не добавляй). Если ни одна тема
   из списка явно не подходит к задаче, укажи "Другое". Список — это
@@ -82,7 +96,8 @@ type ContentPart =
 
 export async function extractTasksWithAi(input: {
   text?: string;
-  file?: { mimeType: string; base64: string };
+  /** Несколько файлов — это страницы одного материала, по порядку. */
+  files?: { mimeType: string; base64: string }[];
   topics: string[];
   subject: Subject;
 }): Promise<AiExtractResult> {
@@ -93,20 +108,26 @@ export async function extractTasksWithAi(input: {
   const baseUrl = (process.env.AI_BASE_URL ?? "https://api.aitunnel.ru/v1").replace(/\/$/, "");
   const model = process.env.AI_MODEL ?? "gemini-2.5-flash";
 
+  const files = input.files ?? [];
   const content: ContentPart[] = [
-    { type: "text", text: buildPrompt(input.topics, input.subject) },
+    { type: "text", text: buildPrompt(input.topics, input.subject, files.length > 1) },
   ];
-  if (input.file) {
-    const dataUrl = `data:${input.file.mimeType};base64,${input.file.base64}`;
+  for (const [i, file] of files.entries()) {
+    const dataUrl = `data:${file.mimeType};base64,${file.base64}`;
+    // Явная нумерация страниц: помогает модели держать порядок и не склеивать
+    // соседние задания с разных страниц.
+    if (files.length > 1) {
+      content.push({ type: "text", text: `Страница ${i + 1}:` });
+    }
     // PDF идёт как "file" (формат OpenAI-совместимых API для документов),
     // изображения — как "image_url" (стандартный vision-формат): это два
     // разных типа контент-парта, модель их не взаимозаменяет.
-    if (input.file.mimeType.startsWith("image/")) {
+    if (file.mimeType.startsWith("image/")) {
       content.push({ type: "image_url", image_url: { url: dataUrl } });
     } else {
       content.push({
         type: "file",
-        file: { filename: "material.pdf", file_data: dataUrl },
+        file: { filename: `material-${i + 1}.pdf`, file_data: dataUrl },
       });
     }
   }

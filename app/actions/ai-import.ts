@@ -16,6 +16,12 @@ export type AiImportState = {
 };
 
 const MAX_FILE = 8 * 1024 * 1024;
+/** Больше пяти страниц за раз модель не разбирает: ответ упирается в
+ * max_tokens и обрезанный JSON уже не парсится. */
+const MAX_FILES = 5;
+/** Vercel рубит запрос примерно на 4,5 МБ — раньше, чем сработает
+ * bodySizeLimit из next.config.ts. */
+const MAX_TOTAL = 4 * 1024 * 1024;
 const ALLOWED_TYPES = [
   "application/pdf",
   "text/plain",
@@ -55,31 +61,56 @@ export async function aiExtract(
 
   const subject = resolveSubject(session.user);
   const pastedText = String(formData.get("text") ?? "").trim();
-  const file = formData.get("file");
   const topics = await curriculumTopicTitles(subject);
 
-  if (file instanceof File && file.size > 0) {
-    if (file.size > MAX_FILE) {
-      return { error: "Файл больше 8 МБ. Сожмите PDF или разбейте на части." };
+  // getAll: инпут с multiple даёт по записи на файл в порядке выбора, обычный
+  // одиночный инпут — ровно одну. Порядок записей = порядок страниц.
+  const uploads = formData
+    .getAll("file")
+    .filter((v): v is File => v instanceof File && v.size > 0);
+
+  if (uploads.length > 0) {
+    if (uploads.length > MAX_FILES) {
+      return {
+        error: `За один раз можно загрузить до ${MAX_FILES} файлов — остальные страницы отправьте следующим запросом.`,
+      };
     }
-    const mime = file.type || "application/pdf";
-    if (!ALLOWED_TYPES.includes(mime)) {
-      return { error: "Поддерживаются PDF, изображения (JPEG/PNG/WEBP) и текстовые файлы (.txt)." };
+    let total = 0;
+    for (const file of uploads) {
+      const mime = file.type || "application/pdf";
+      if (!ALLOWED_TYPES.includes(mime)) {
+        return { error: "Поддерживаются PDF, изображения (JPEG/PNG/WEBP) и текстовые файлы (.txt)." };
+      }
+      if (file.size > MAX_FILE) {
+        return { error: "Файл больше 8 МБ. Сожмите PDF или разбейте на части." };
+      }
+      total += file.size;
     }
-    if (mime === "text/plain") {
-      const text = await file.text();
+    if (total > MAX_TOTAL) {
+      return { error: "Все файлы вместе больше 4 МБ — отправьте меньше страниц за раз." };
+    }
+    // Пачкой имеет смысл грузить только фото: PDF уже многостраничный,
+    // а .txt читается отдельной ветвью ниже.
+    if (uploads.length > 1 && uploads.some((f) => !f.type.startsWith("image/"))) {
+      return { error: "PDF и .txt загружайте по одному — пачкой можно только фото." };
+    }
+    if (uploads.length === 1 && uploads[0].type === "text/plain") {
+      const text = await uploads[0].text();
       const result = await extractTasksWithAi({ text, topics, subject });
       return result.ok ? { drafts: result.drafts } : { error: result.error };
     }
-    const base64 = Buffer.from(await file.arrayBuffer()).toString("base64");
-    const result = await extractTasksWithAi({
-      file: { mimeType: mime, base64 },
-      topics,
-      subject,
-    });
+    const files = await Promise.all(
+      uploads.map(async (file) => ({
+        mimeType: file.type || "application/pdf",
+        base64: Buffer.from(await file.arrayBuffer()).toString("base64"),
+      })),
+    );
+    const result = await extractTasksWithAi({ files, topics, subject });
     return result.ok ? { drafts: result.drafts } : { error: result.error };
   }
 
+  // Файлы имеют приоритет над вставленным текстом: если пришло и то и другое,
+  // текст молча игнорируется — так было и раньше, менять не стали.
   if (!pastedText) {
     return { error: "Загрузите PDF или вставьте текст с задачами." };
   }

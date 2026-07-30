@@ -6,37 +6,8 @@
 import { useActionState, useState } from "react";
 import { saveAnswer, type AnswerState } from "@/app/actions/submissions";
 import { effectiveScore } from "@/lib/answers";
-
-// Сжимаем фото в браузере: Vercel не пропускает запросы больше 4,5 МБ,
-// а фото с камеры обычно тяжелее. Для проверки решения хватит 2000 px.
-async function compressImage(file: File): Promise<File> {
-  if (!file.type.startsWith("image/")) return file;
-  try {
-    const bitmap = await createImageBitmap(file);
-    const maxSide = 2000;
-    const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
-    const width = Math.round(bitmap.width * scale);
-    const height = Math.round(bitmap.height * scale);
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return file;
-    ctx.drawImage(bitmap, 0, 0, width, height);
-    const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob(resolve, "image/jpeg", 0.85),
-    );
-    if (!blob) return file;
-    // Если сжатие не помогло, а исходник и так мал — оставляем как есть
-    if (blob.size >= file.size && file.size < 3 * 1024 * 1024) return file;
-    return new File([blob], file.name.replace(/\.\w+$/, "") + ".jpg", {
-      type: "image/jpeg",
-    });
-  } catch {
-    // Формат не декодировался (редкий случай) — отправим оригинал
-    return file;
-  }
-}
+// Для проверки решения хватит дефолтных 2000 px / 0.85.
+import { compressImage } from "@/lib/image-compress";
 
 type Entry = {
   id: string;
